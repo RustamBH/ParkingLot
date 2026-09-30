@@ -10,7 +10,7 @@ graph TB
         A3[🖥 Панель администратора]
     end
 
-    subgrouth GATEWAY["🌐 API Gateway"]
+    subgraph GATEWAY["🌐 API Gateway"]
         B1[Nginx :80]
         B2[SSL Termination]
         B3[Rate Limiting]

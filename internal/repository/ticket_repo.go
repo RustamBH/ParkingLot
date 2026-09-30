@@ -24,10 +24,15 @@ func (r *TicketRepo) Create(ctx context.Context, ticket *domain.Ticket) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, total_cost, created_at, updated_at
 	`
-	return r.db.QueryRow(ctx, query,
+	err := r.db.QueryRow(ctx, query,
 		ticket.Number, ticket.ParkingID, ticket.PlateNumber,
 		ticket.EntryTime, ticket.RateType, ticket.PhotoURL, ticket.IsActive,
 	).Scan(&ticket.ID, &ticket.TotalCost, &ticket.CreatedAt, &ticket.UpdatedAt)
+	// уникальный индекс гарантирует один активный билет на номер даже при параллельных заездах
+	if isUniqueViolation(err, "uniq_tickets_active_plate") {
+		return domain.ErrActiveTicketExists
+	}
+	return err
 }
 
 // получение билета по номеру
@@ -72,10 +77,17 @@ func (r *TicketRepo) Exit(ctx context.Context, ticketID int64, exitTime time.Tim
 	query := `
 		UPDATE tickets 
 		SET exit_time = $1, total_cost = $2, is_active = false, updated_at = $3 
-		WHERE id = $4
+		WHERE id = $4 AND is_active = true
 	`
-	_, err := r.db.Exec(ctx, query, exitTime, totalCost, time.Now(), ticketID)
-	return err
+	n, err := r.db.Exec(ctx, query, exitTime, totalCost, time.Now(), ticketID)
+	if err != nil {
+		return err
+	}
+	// билет уже закрыт параллельным запросом — место повторно не освобождаем
+	if n == 0 {
+		return domain.ErrTicketNotActive
+	}
+	return nil
 }
 
 // получение истории билетов по номеру авто

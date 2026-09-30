@@ -12,8 +12,11 @@ import (
 
 // MockParkingRepo реализует ParkingRepository для тестов
 type MockParkingRepo struct {
-	parkings []*domain.ParkingZone
-	err      error
+	parkings  []*domain.ParkingZone
+	err       error
+	occupyErr error
+	occupied  int
+	released  int
 }
 
 func (m *MockParkingRepo) Create(ctx context.Context, parking *domain.ParkingZone) error {
@@ -29,7 +32,7 @@ func (m *MockParkingRepo) GetByID(ctx context.Context, id int64) (*domain.Parkin
 			return p, nil
 		}
 	}
-	return nil, nil
+	return nil, domain.ErrNotFound
 }
 
 func (m *MockParkingRepo) GetNearby(ctx context.Context, lat, lon, radiusKM float64, limit int) ([]*domain.ParkingZone, error) {
@@ -39,30 +42,62 @@ func (m *MockParkingRepo) GetNearby(ctx context.Context, lat, lon, radiusKM floa
 	return m.parkings, nil
 }
 
-func (m *MockParkingRepo) UpdateFreeSpots(ctx context.Context, id int64, freeSpots int) error {
+func (m *MockParkingRepo) OccupySpot(ctx context.Context, id int64) error {
+	if m.occupyErr != nil {
+		return m.occupyErr
+	}
+	m.occupied++
+	return nil
+}
+
+func (m *MockParkingRepo) ReleaseSpot(ctx context.Context, id int64) error {
+	m.released++
 	return nil
 }
 
 // MockTicketRepo реализует TicketRepository для тестов
 type MockTicketRepo struct {
-	err error
+	err       error
+	createErr error
+	exitErr   error
+	ticket    *domain.Ticket // возвращается из GetByNumber
+	active    *domain.Ticket // возвращается из GetActiveByPlate
+	created   *domain.Ticket
+	exitCost  float64
 }
 
 func (m *MockTicketRepo) Create(ctx context.Context, ticket *domain.Ticket) error {
+	if m.createErr != nil {
+		return m.createErr
+	}
 	ticket.ID = 1
 	ticket.CreatedAt = time.Now()
+	m.created = ticket
 	return m.err
 }
 
 func (m *MockTicketRepo) GetByNumber(ctx context.Context, number string) (*domain.Ticket, error) {
-	return nil, m.err
+	if m.ticket == nil {
+		return nil, domain.ErrNotFound
+	}
+	return m.ticket, m.err
 }
 
 func (m *MockTicketRepo) GetActiveByPlate(ctx context.Context, plateNumber string) (*domain.Ticket, error) {
-	return nil, m.err
+	if m.active != nil {
+		return m.active, nil
+	}
+	if m.err != nil {
+		return nil, m.err
+	}
+	return nil, domain.ErrNotFound
 }
 
 func (m *MockTicketRepo) Exit(ctx context.Context, ticketID int64, exitTime time.Time, totalCost float64) error {
+	m.exitCost = totalCost
+	if m.exitErr != nil {
+		return m.exitErr
+	}
 	return m.err
 }
 
@@ -107,11 +142,13 @@ func (m *MockRateRepo) Update(ctx context.Context, rate *domain.ParkingRate) err
 
 // MockEventRepo реализует EventRepository для тестов
 type MockEventRepo struct {
-	err error
+	err    error
+	events []*domain.Event
 }
 
 func (m *MockEventRepo) Create(ctx context.Context, event *domain.Event) error {
 	event.ID = 1
+	m.events = append(m.events, event)
 	return m.err
 }
 

@@ -2,10 +2,24 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"parking-mvp/internal/domain"
 )
+
+// код ошибки PostgreSQL для нарушения уникальности
+const pgUniqueViolation = "23505"
+
+// isUniqueViolation проверяет, что err — нарушение ограничения constraint
+func isUniqueViolation(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation && pgErr.ConstraintName == constraint
+}
 
 // DB представляет подключение к базе данных
 type DB struct {
@@ -56,8 +70,13 @@ type pgxRow struct {
 	}
 }
 
+// Scan переводит pgx.ErrNoRows в domain.ErrNotFound, чтобы слои выше не зависели от драйвера
 func (r *pgxRow) Scan(dest ...interface{}) error {
-	return r.row.Scan(dest...)
+	err := r.row.Scan(dest...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ErrNotFound
+	}
+	return err
 }
 
 // интерфейс для сканирования множества строк

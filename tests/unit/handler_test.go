@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -236,7 +238,7 @@ func TestRootHandler(t *testing.T) {
 	}
 }
 
-// TestEntryHandlerError проверяет entry с ошибкой usecase
+// TestEntryHandlerError проверяет, что неизвестная ошибка usecase даёт 500
 func TestEntryHandlerError(t *testing.T) {
 	muc := &mockUsecase{
 		EntryFn: func(ctx context.Context, req usecase.EntryRequest) (*usecase.EntryResponse, error) {
@@ -257,12 +259,12 @@ func TestEntryHandlerError(t *testing.T) {
 
 	handler.Entry(w, req)
 
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status 400, got %d", w.Code)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected status 500, got %d", w.Code)
 	}
 }
 
-// TestExitHandlerError проверяет exit с ошибкой usecase
+// TestExitHandlerError проверяет, что неизвестная ошибка usecase даёт 500
 func TestExitHandlerError(t *testing.T) {
 	muc := &mockUsecase{
 		ExitFn: func(ctx context.Context, req usecase.ExitRequest) (*usecase.ExitResponse, error) {
@@ -281,7 +283,78 @@ func TestExitHandlerError(t *testing.T) {
 
 	handler.Exit(w, req)
 
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status 400, got %d", w.Code)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected status 500, got %d", w.Code)
+	}
+}
+
+// TestHandlerErrorMapping проверяет коды ответа для доменных ошибок и корректный JSON ошибки
+func TestHandlerErrorMapping(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"not found", fmt.Errorf("get ticket: %w", domain.ErrNotFound), http.StatusNotFound},
+		{"ticket not active", domain.ErrTicketNotActive, http.StatusConflict},
+		{"no spots", domain.ErrNoAvailableSpots, http.StatusConflict},
+		{"active ticket", fmt.Errorf("%w: TK-1", domain.ErrActiveTicketExists), http.StatusConflict},
+		{"message with quotes", errors.New(`db said "boom"`), http.StatusInternalServerError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			muc := &mockUsecase{
+				ExitFn: func(ctx context.Context, req usecase.ExitRequest) (*usecase.ExitResponse, error) {
+					return nil, tt.err
+				},
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/exit", bytes.NewBufferString(`{"ticket_number":"TK-1"}`))
+			w := httptest.NewRecorder()
+
+			phttppkg.NewHandler(muc).Exit(w, req)
+
+			assert.Equal(t, tt.want, w.Code)
+			assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			var resp map[string]string
+			assert.NoError(t, json.NewDecoder(w.Body).Decode(&resp), "error body must be valid JSON")
+			assert.NotEmpty(t, resp["error"])
+		})
+	}
+}
+
+// TestEntryHandlerInvalidRateType проверяет валидацию rate_type
+func TestEntryHandlerInvalidRateType(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/entry",
+		bytes.NewBufferString(`{"parking_id":1,"plate_number":"А123БВ77","rate_type":"weekly"}`))
+	w := httptest.NewRecorder()
+
+	phttppkg.NewHandler(&mockUsecase{}).Entry(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+// TestRoutes проверяет маршрутизацию: неизвестный путь — 404, кривые query-параметры — 400
+func TestRoutes(t *testing.T) {
+	mux := http.NewServeMux()
+	phttppkg.NewHandler(&mockUsecase{}).RegisterRoutes(mux)
+
+	tests := []struct {
+		path string
+		want int
+	}{
+		{"/", http.StatusOK},
+		{"/unknown", http.StatusNotFound},
+		{"/api/v1/parkings/nearby?lat=55.75&lon=37.61", http.StatusOK},
+		{"/api/v1/parkings/nearby?lat=55.75&lon=37.61&limit=abc", http.StatusBadRequest},
+		{"/api/v1/parkings/nearby?lat=95&lon=37.61", http.StatusBadRequest},
+		{"/api/v1/tickets/history?plate=A1&offset=-1", http.StatusBadRequest},
+		{"/api/v1/tickets/history?plate=A1", http.StatusOK},
+	}
+
+	for _, tt := range tests {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tt.path, nil))
+		assert.Equal(t, tt.want, w.Code, tt.path)
 	}
 }

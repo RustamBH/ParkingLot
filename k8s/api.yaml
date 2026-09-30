@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+data:
+  PORT: "8080"
+  REDIS_ADDR: redis:6379
+  # Kafka-consumer в коде пока заглушка и к брокеру не подключается, поэтому Kafka в кластер не ставится
+  KAFKA_BROKERS: kafka:9092
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  # Docker Desktop публикует LoadBalancer на localhost
+  type: LoadBalancer
+  selector:
+    app: api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      initContainers:
+        # API падает при старте без БД — ждём, пока Postgres начнёт принимать соединения
+        - name: wait-for-postgres
+          image: postgis/postgis:15-3.3
+          command: ["sh", "-c", "until pg_isready -h postgres -p 5432; do echo waiting for postgres; sleep 2; done"]
+      containers:
+        - name: api
+          # локальный образ: docker build -t parking-mvp-api:local .
+          image: parking-mvp-api:local
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: api-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: DATABASE_URL
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 128Mi

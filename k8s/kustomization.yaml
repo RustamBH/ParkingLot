@@ -1,0 +1,28 @@
+# Локальный деплой parking-mvp (Docker Desktop Kubernetes).
+# Миграции берутся из ../migrations, поэтому нужен флаг --load-restrictor.
+# Рендерить в файл, а не через "|": Windows PowerShell 5.1 перекодирует конвейер в ASCII
+# и кириллица в миграциях превращается в "?":
+#   kubectl kustomize k8s --load-restrictor LoadRestrictionsNone -o $env:TEMP\parking-k8s.yaml
+#   kubectl apply -f $env:TEMP\parking-k8s.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: parking
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: parking-mvp
+
+resources:
+  - namespace.yaml
+  - secret.yaml
+  - postgres.yaml
+  - redis.yaml
+  - api.yaml
+
+configMapGenerator:
+  # монтируется в /docker-entrypoint-initdb.d и выполняется при первом старте пустой БД
+  - name: postgres-migrations
+    files:
+      - ../migrations/001_init.sql
+      - ../migrations/002_active_ticket_unique.sql

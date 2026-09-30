@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"time"
 
 	"parking-mvp/internal/domain"
 )
@@ -30,7 +29,7 @@ func NewEventProcessor(
 	}
 }
 
-// Start запускает消费者 Kafka
+// Start запускает Kafka consumer
 func (p *EventProcessor) Start(ctx context.Context, brokers []string, topic string) error {
 	// TODO: реализовать полноценного Kafka consumer
 	// Для MVP используем простую обёртку
@@ -113,31 +112,4 @@ func ProcessEventFromKafka(msg []byte) error {
 	}
 
 	return nil
-}
-
-// CalculateCostForTicket вычисляет стоимость для билета
-func CalculateCostForTicket(entryTime time.Time, exitTime time.Time, rate *domain.ParkingRate) float64 {
-	durationMin := int(exitTime.Sub(entryTime).Minutes())
-
-	switch rate.RateType {
-	case domain.RateTypeMinute:
-		return float64(durationMin) * rate.RatePerUnit
-	case domain.RateTypeHourly:
-		hours := (durationMin + 59) / 60
-		return float64(hours) * rate.RatePerUnit
-	case domain.RateTypeDaily:
-		days := durationMin / (24 * 60)
-		if durationMin%(24*60) > 0 {
-			days++
-		}
-		return float64(days) * rate.RatePerUnit
-	case domain.RateTypeNightly:
-		hour := exitTime.Hour()
-		if hour >= 22 || hour < 8 {
-			return rate.RatePerUnit
-		}
-		return 0
-	default:
-		return 0
-	}
 }

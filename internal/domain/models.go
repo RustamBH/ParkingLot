@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"time"
 )
 
@@ -68,10 +69,10 @@ type CameraPhoto struct {
 
 // событие в системе (для Kafka)
 type Event struct {
-	ID        int64     `json:"id"`
-	Type      EventType `json:"type"`
-	Payload   string    `json:"payload"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        int64           `json:"id"`
+	Type      EventType       `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
 }
 
 // тип события

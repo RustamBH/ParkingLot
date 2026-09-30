@@ -2,7 +2,12 @@ package usecase
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"math/big"
 	"time"
 
 	"parking-mvp/internal/domain"
@@ -97,22 +102,43 @@ func NewParkingUsecase(
 
 // обработка заезда на парковку
 func (uc *ParkingUsecase) Entry(ctx context.Context, req EntryRequest) (*EntryResponse, error) {
-	parking, err := uc.parkingRepo.GetByID(ctx, req.ParkingID)
-	if err != nil {
-		return nil, fmt.Errorf("parking not found: %w", err)
+	if req.RateType == "" {
+		req.RateType = domain.RateTypeDaily
+	}
+	if !req.RateType.Valid() {
+		return nil, domain.ErrInvalidRateType
 	}
 
+	parking, err := uc.parkingRepo.GetByID(ctx, req.ParkingID)
+	if err != nil {
+		return nil, fmt.Errorf("get parking %d: %w", req.ParkingID, err)
+	}
+
+	// быстрая проверка; окончательно место резервирует атомарный OccupySpot ниже
 	if parking.FreeSpots <= 0 {
-		return nil, fmt.Errorf("no available spots")
+		return nil, domain.ErrNoAvailableSpots
 	}
 
 	existingTicket, err := uc.ticketRepo.GetActiveByPlate(ctx, req.PlateNumber)
-	if err == nil && existingTicket != nil {
-		return nil, fmt.Errorf("active ticket already exists: %s", existingTicket.Number)
+	switch {
+	case err == nil && existingTicket != nil:
+		return nil, fmt.Errorf("%w: %s", domain.ErrActiveTicketExists, existingTicket.Number)
+	case err != nil && !errors.Is(err, domain.ErrNotFound):
+		return nil, fmt.Errorf("check active ticket: %w", err)
+	}
+
+	if err := uc.parkingRepo.OccupySpot(ctx, req.ParkingID); err != nil {
+		return nil, fmt.Errorf("occupy spot: %w", err)
+	}
+
+	ticketNumber, err := generateTicketNumber()
+	if err != nil {
+		uc.releaseSpot(ctx, req.ParkingID)
+		return nil, err
 	}
 
 	ticket := &domain.Ticket{
-		Number:      generateTicketNumber(),
+		Number:      ticketNumber,
 		ParkingID:   req.ParkingID,
 		PlateNumber: req.PlateNumber,
 		EntryTime:   time.Now(),
@@ -122,27 +148,21 @@ func (uc *ParkingUsecase) Entry(ctx context.Context, req EntryRequest) (*EntryRe
 	}
 
 	if err := uc.ticketRepo.Create(ctx, ticket); err != nil {
+		// билет не создан — возвращаем занятое место
+		uc.releaseSpot(ctx, req.ParkingID)
 		return nil, fmt.Errorf("create ticket: %w", err)
 	}
 
-	if err := uc.parkingRepo.UpdateFreeSpots(ctx, req.ParkingID, parking.FreeSpots-1); err != nil {
-		return nil, fmt.Errorf("update free spots: %w", err)
-	}
-
-	eventPayload := domain.EventPayloadEntry{
+	// не блокируем заезд из-за ошибки события
+	uc.saveEvent(ctx, domain.EventEntry, domain.EventPayloadEntry{
 		TicketNumber: ticket.Number,
 		ParkingID:    req.ParkingID,
 		PlateNumber:  req.PlateNumber,
+		Latitude:     parking.Latitude,
+		Longitude:    parking.Longitude,
 		CameraID:     req.CameraID,
 		PhotoURL:     req.PhotoURL,
-	}
-
-	if err := uc.eventRepo.Create(ctx, &domain.Event{
-		Type:    domain.EventEntry,
-		Payload: fmt.Sprintf("%v", eventPayload),
-	}); err != nil {
-		// не блокируем заезд из-за ошибки события
-	}
+	})
 
 	if req.PhotoURL != "" && req.CameraID != "" {
 		photo := &domain.CameraPhoto{
@@ -151,7 +171,9 @@ func (uc *ParkingUsecase) Entry(ctx context.Context, req EntryRequest) (*EntryRe
 			PhotoURL:   req.PhotoURL,
 			CapturedAt: time.Now(),
 		}
-		_ = uc.photoRepo.Create(ctx, photo)
+		if err := uc.photoRepo.Create(ctx, photo); err != nil {
+			log.Printf("save camera photo for ticket %s: %v", ticket.Number, err)
+		}
 	}
 
 	return &EntryResponse{
@@ -168,45 +190,37 @@ func (uc *ParkingUsecase) Entry(ctx context.Context, req EntryRequest) (*EntryRe
 func (uc *ParkingUsecase) Exit(ctx context.Context, req ExitRequest) (*ExitResponse, error) {
 	ticket, err := uc.ticketRepo.GetByNumber(ctx, req.TicketNumber)
 	if err != nil {
-		return nil, fmt.Errorf("ticket not found: %w", err)
+		return nil, fmt.Errorf("get ticket %s: %w", req.TicketNumber, err)
 	}
 
 	if !ticket.IsActive {
-		return nil, fmt.Errorf("ticket is not active")
+		return nil, domain.ErrTicketNotActive
 	}
 
 	rate, err := uc.rateRepo.GetActiveRate(ctx, ticket.ParkingID, ticket.RateType)
 	if err != nil {
-		return nil, fmt.Errorf("rate not found: %w", err)
+		return nil, fmt.Errorf("get %s rate: %w", ticket.RateType, err)
 	}
 
 	exitTime := time.Now()
-	duration := int(exitTime.Sub(ticket.EntryTime).Minutes())
-	totalCost := uc.calculateCost(duration, rate)
+	duration := domain.DurationMinutes(ticket.EntryTime, exitTime)
+	totalCost := rate.CalculateCost(duration)
 
+	// Exit закрывает только активный билет, поэтому место освобождается ровно один раз
 	if err := uc.ticketRepo.Exit(ctx, ticket.ID, exitTime, totalCost); err != nil {
 		return nil, fmt.Errorf("exit ticket: %w", err)
 	}
 
-	parking, err := uc.parkingRepo.GetByID(ctx, ticket.ParkingID)
-	if err == nil {
-		_ = uc.parkingRepo.UpdateFreeSpots(ctx, ticket.ParkingID, parking.FreeSpots+1)
-	}
+	uc.releaseSpot(ctx, ticket.ParkingID)
 
-	eventPayload := domain.EventPayloadExit{
+	// не блокируем выезд из-за ошибки события
+	uc.saveEvent(ctx, domain.EventExit, domain.EventPayloadExit{
 		TicketNumber: ticket.Number,
 		ParkingID:    ticket.ParkingID,
 		ExitTime:     exitTime,
 		TotalCost:    totalCost,
 		Duration:     duration,
-	}
-
-	if err := uc.eventRepo.Create(ctx, &domain.Event{
-		Type:    domain.EventExit,
-		Payload: fmt.Sprintf("%v", eventPayload),
-	}); err != nil {
-		// не блокируем выезд из-за ошибки события
-	}
+	})
 
 	return &ExitResponse{
 		TicketNumber: ticket.Number,
@@ -244,37 +258,44 @@ func (uc *ParkingUsecase) GetHistory(ctx context.Context, req HistoryRequest) ([
 	return uc.ticketRepo.GetHistory(ctx, req.PlateNumber, req.Limit, req.Offset)
 }
 
-// вычисление стоимости парковки
-func (uc *ParkingUsecase) calculateCost(durationMin int, rate *domain.ParkingRate) float64 {
-	switch rate.RateType {
-	case domain.RateTypeMinute:
-		return float64(durationMin) * rate.RatePerUnit
-	case domain.RateTypeHourly:
-		hours := (durationMin + 59) / 60
-		return float64(hours) * rate.RatePerUnit
-	case domain.RateTypeDaily:
-		days := int(durationMin) / (24 * 60)
-		if durationMin%(24*60) > 0 {
-			days++
-		}
-		return float64(days) * rate.RatePerUnit
-	case domain.RateTypeNightly:
-		return rate.RatePerUnit
-	default:
-		return 0
+// releaseSpot освобождает место; ошибка только логируется, чтобы не срывать основной сценарий
+func (uc *ParkingUsecase) releaseSpot(ctx context.Context, parkingID int64) {
+	if err := uc.parkingRepo.ReleaseSpot(ctx, parkingID); err != nil {
+		log.Printf("release spot on parking %d: %v", parkingID, err)
+	}
+}
+
+// saveEvent сохраняет событие с JSON-нагрузкой; ошибка только логируется
+func (uc *ParkingUsecase) saveEvent(ctx context.Context, eventType domain.EventType, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("marshal %s event: %v", eventType, err)
+		return
+	}
+	if err := uc.eventRepo.Create(ctx, &domain.Event{Type: eventType, Payload: data}); err != nil {
+		log.Printf("save %s event: %v", eventType, err)
 	}
 }
 
 // генерация уникального номера билета
-func generateTicketNumber() string {
-	return fmt.Sprintf("TK-%d-%s", time.Now().UnixMilli(), randomString(6))
+func generateTicketNumber() (string, error) {
+	suffix, err := randomString(6)
+	if err != nil {
+		return "", fmt.Errorf("generate ticket number: %w", err)
+	}
+	return fmt.Sprintf("TK-%d-%s", time.Now().UnixMilli(), suffix), nil
 }
 
-func randomString(n int) string {
+// randomString возвращает криптостойкую случайную строку из n символов
+func randomString(n int) (string, error) {
 	const chars = "abcdefghijklmnopqrstuvwxyz0123456789"
 	b := make([]byte, n)
 	for i := range b {
-		b[i] = chars[time.Now().UnixNano()%int64(len(chars))]
+		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
+		if err != nil {
+			return "", err
+		}
+		b[i] = chars[idx.Int64()]
 	}
-	return string(b)
+	return string(b), nil
 }

@@ -2,15 +2,13 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"parking-mvp/internal/domain"
 )
 
-var (
-	ErrNotFound = errors.New("record not found")
-)
+// ErrNotFound оставлен для обратной совместимости; это та же ошибка, что domain.ErrNotFound
+var ErrNotFound = domain.ErrNotFound
 
 // реализация ParkingRepository с использованием PostGIS
 type ParkingRepo struct {
@@ -47,9 +45,6 @@ func (r *ParkingRepo) GetByID(ctx context.Context, id int64) (*domain.ParkingZon
 		&parking.CreatedAt, &parking.UpdatedAt,
 	)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrNotFound
-		}
 		return nil, err
 	}
 	return parking, nil
@@ -66,17 +61,17 @@ func (r *ParkingRepo) GetNearby(ctx context.Context, lat, lon, radiusKM float64,
 		FROM parking_zones
 		WHERE ST_DWithin(
 			geography(ST_MakePoint(longitude, latitude)),
-			geography(ST_MakePoint($3, $4)),
-			$5
+			geography(ST_MakePoint($2, $3)),
+			$4
 		)
 		ORDER BY ST_Distance(
 			geography(ST_MakePoint(longitude, latitude)),
-			geography(ST_MakePoint($3, $4))
+			geography(ST_MakePoint($2, $3))
 		) ASC
 		LIMIT $1
 	`
 
-	rows, err := r.db.Query(ctx, query, limit, lat, lon, radiusM)
+	rows, err := r.db.Query(ctx, query, limit, lon, lat, radiusM)
 	if err != nil {
 		return nil, err
 	}
@@ -98,8 +93,23 @@ func (r *ParkingRepo) GetNearby(ctx context.Context, lat, lon, radiusKM float64,
 	return parkings, rows.Err()
 }
 
-func (r *ParkingRepo) UpdateFreeSpots(ctx context.Context, id int64, freeSpots int) error {
-	query := `UPDATE parking_zones SET free_spots = $1, updated_at = $2 WHERE id = $3`
-	_, err := r.db.Exec(ctx, query, freeSpots, time.Now(), id)
+// OccupySpot уменьшает free_spots одним запросом: проверка и запись атомарны,
+// поэтому два параллельных заезда не займут одно и то же место
+func (r *ParkingRepo) OccupySpot(ctx context.Context, id int64) error {
+	query := `UPDATE parking_zones SET free_spots = free_spots - 1, updated_at = $1 WHERE id = $2 AND free_spots > 0`
+	n, err := r.db.Exec(ctx, query, time.Now(), id)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return domain.ErrNoAvailableSpots
+	}
+	return nil
+}
+
+// ReleaseSpot увеличивает free_spots, не превышая total_spots
+func (r *ParkingRepo) ReleaseSpot(ctx context.Context, id int64) error {
+	query := `UPDATE parking_zones SET free_spots = LEAST(free_spots + 1, total_spots), updated_at = $1 WHERE id = $2`
+	_, err := r.db.Exec(ctx, query, time.Now(), id)
 	return err
 }
