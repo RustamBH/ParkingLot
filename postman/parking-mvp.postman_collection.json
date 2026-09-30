@@ -1,0 +1,267 @@
+{
+  "info": {
+    "name": "Parking MVP",
+    "description": "Проверка HTTP-ручек parking-mvp. Запускать по порядку (Run collection): заезд сохраняет ticket_number, выезд и история его используют.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:8080" },
+    { "key": "plate", "value": "" },
+    { "key": "ticket_number", "value": "" }
+  ],
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// неизвестный путь обрабатывает сам ServeMux и отвечает text/plain",
+          "if (pm.info.requestName !== 'Неизвестный путь (404)') {",
+          "  pm.test('Ответ в JSON', () => pm.response.to.have.header('Content-Type', 'application/json'));",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "Служебные",
+      "item": [
+        {
+          "name": "Health",
+          "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/health" },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('200 OK', () => pm.response.to.have.status(200));",
+            "pm.test('status = ok', () => pm.expect(pm.response.json().status).to.eql('ok'));"
+          ] } }]
+        },
+        {
+          "name": "Root",
+          "request": { "method": "GET", "url": "{{baseUrl}}/" },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('200 OK', () => pm.response.to.have.status(200));",
+            "pm.test('service = parking-mvp', () => pm.expect(pm.response.json().service).to.eql('parking-mvp'));"
+          ] } }]
+        }
+      ]
+    },
+    {
+      "name": "Парковки",
+      "item": [
+        {
+          "name": "Nearby — парковки рядом",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/parkings/nearby?lat=55.75&lon=37.61&radius_km=2&limit=10",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "parkings", "nearby"],
+              "query": [
+                { "key": "lat", "value": "55.75" },
+                { "key": "lon", "value": "37.61" },
+                { "key": "radius_km", "value": "2" },
+                { "key": "limit", "value": "10" }
+              ]
+            }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('200 OK', () => pm.response.to.have.status(200));",
+            "const parkings = pm.response.json().parkings;",
+            "pm.test('Есть парковки', () => pm.expect(parkings).to.be.an('array').that.is.not.empty);",
+            "pm.test('У парковок есть free_spots', () => pm.expect(parkings[0]).to.have.property('free_spots'));"
+          ] } }]
+        },
+        {
+          "name": "Nearby — неверный limit (400)",
+          "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/parkings/nearby?lat=55.75&lon=37.61&limit=abc" },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('400 Bad Request', () => pm.response.to.have.status(400));",
+            "pm.test('Есть поле error', () => pm.expect(pm.response.json().error).to.be.a('string'));"
+          ] } }]
+        },
+        {
+          "name": "Nearby — lat вне диапазона (400)",
+          "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/parkings/nearby?lat=95&lon=37.61" },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('400 Bad Request', () => pm.response.to.have.status(400));"
+          ] } }]
+        }
+      ]
+    },
+    {
+      "name": "Билеты",
+      "item": [
+        {
+          "name": "Entry — заезд (201)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/entry",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"parking_id\": 1,\n  \"plate_number\": \"{{plate}}\",\n  \"rate_type\": \"hourly\",\n  \"camera_id\": \"cam-001\",\n  \"photo_url\": \"http://example.com/photo.jpg\"\n}"
+            }
+          },
+          "event": [
+            { "listen": "prerequest", "script": { "type": "text/javascript", "exec": [
+              "// новый номер на каждый запуск, чтобы не упираться в 409 от прошлых прогонов",
+              "const n = Math.floor(100 + Math.random() * 900);",
+              "pm.collectionVariables.set('plate', 'А' + n + 'ВС77');"
+            ] } },
+            { "listen": "test", "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.test('Выдан номер билета', () => pm.expect(body.ticket_number).to.match(/^TK-\\d+-[a-z0-9]{6}$/));",
+              "pm.test('Номер машины совпадает', () => pm.expect(body.plate_number).to.eql(pm.collectionVariables.get('plate')));",
+              "pm.collectionVariables.set('ticket_number', body.ticket_number);"
+            ] } }
+          ]
+        },
+        {
+          "name": "Entry — повторный заезд той же машины (409)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/entry",
+            "body": { "mode": "raw", "raw": "{\n  \"parking_id\": 1,\n  \"plate_number\": \"{{plate}}\"\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+            "pm.test('Сообщение об активном билете', () => pm.expect(pm.response.json().error).to.include('active ticket already exists'));"
+          ] } }]
+        },
+        {
+          "name": "Entry — несуществующая парковка (404)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/entry",
+            "body": { "mode": "raw", "raw": "{\n  \"parking_id\": 999,\n  \"plate_number\": \"Х000ХХ77\"\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('404 Not Found', () => pm.response.to.have.status(404));"
+          ] } }]
+        },
+        {
+          "name": "Entry — неверный rate_type (400)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/entry",
+            "body": { "mode": "raw", "raw": "{\n  \"parking_id\": 1,\n  \"plate_number\": \"Х000ХХ77\",\n  \"rate_type\": \"weekly\"\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('400 Bad Request', () => pm.response.to.have.status(400));"
+          ] } }]
+        },
+        {
+          "name": "Entry — без номера машины (400)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/entry",
+            "body": { "mode": "raw", "raw": "{\n  \"parking_id\": 1\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('400 Bad Request', () => pm.response.to.have.status(400));",
+            "pm.test('plate_number is required', () => pm.expect(pm.response.json().error).to.eql('plate_number is required'));"
+          ] } }]
+        },
+        {
+          "name": "Entry — битый JSON (400)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/entry",
+            "body": { "mode": "raw", "raw": "not a json" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('400 Bad Request', () => pm.response.to.have.status(400));"
+          ] } }]
+        },
+        {
+          "name": "Exit — выезд (200)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/exit",
+            "body": { "mode": "raw", "raw": "{\n  \"ticket_number\": \"{{ticket_number}}\"\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('200 OK', () => pm.response.to.have.status(200));",
+            "const body = pm.response.json();",
+            "pm.test('Тот же билет', () => pm.expect(body.ticket_number).to.eql(pm.collectionVariables.get('ticket_number')));",
+            "pm.test('Есть стоимость и длительность', () => {",
+            "  pm.expect(body.total_cost).to.be.a('number');",
+            "  pm.expect(body.duration_min).to.be.a('number');",
+            "});"
+          ] } }]
+        },
+        {
+          "name": "Exit — повторный выезд (409)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/exit",
+            "body": { "mode": "raw", "raw": "{\n  \"ticket_number\": \"{{ticket_number}}\"\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+            "pm.test('ticket is not active', () => pm.expect(pm.response.json().error).to.eql('ticket is not active'));"
+          ] } }]
+        },
+        {
+          "name": "Exit — несуществующий билет (404)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/tickets/exit",
+            "body": { "mode": "raw", "raw": "{\n  \"ticket_number\": \"TK-nope\"\n}" }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('404 Not Found', () => pm.response.to.have.status(404));"
+          ] } }]
+        },
+        {
+          "name": "History — история по номеру машины",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/tickets/history?plate={{plate}}&limit=20&offset=0",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "tickets", "history"],
+              "query": [
+                { "key": "plate", "value": "{{plate}}" },
+                { "key": "limit", "value": "20" },
+                { "key": "offset", "value": "0" }
+              ]
+            }
+          },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('200 OK', () => pm.response.to.have.status(200));",
+            "const tickets = pm.response.json().tickets;",
+            "pm.test('В истории есть наш закрытый билет', () => {",
+            "  const t = tickets.find(x => x.number === pm.collectionVariables.get('ticket_number'));",
+            "  pm.expect(t, 'билет не найден в истории').to.exist;",
+            "  pm.expect(t.is_active).to.be.false;",
+            "});"
+          ] } }]
+        },
+        {
+          "name": "History — без plate (400)",
+          "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/tickets/history" },
+          "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+            "pm.test('400 Bad Request', () => pm.response.to.have.status(400));"
+          ] } }]
+        }
+      ]
+    },
+    {
+      "name": "Неизвестный путь (404)",
+      "request": { "method": "GET", "url": "{{baseUrl}}/unknown" },
+      "event": [{ "listen": "test", "script": { "type": "text/javascript", "exec": [
+        "pm.test('404 Not Found', () => pm.response.to.have.status(404));"
+      ] } }]
+    }
+  ]
+}
